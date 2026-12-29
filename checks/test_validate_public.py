@@ -1,5 +1,6 @@
 """Synthetic regression cases, never actual private records."""
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
 from validate_public import ALLOWED, check
@@ -60,6 +61,33 @@ class PublicScopeTests(unittest.TestCase):
     def test_binary_file_rejected(self):
         (self.root / 'README.md').write_bytes(b'\0')
         self.assertIn('README.md: invalid-public-text-file', self.errors())
+
+
+class PublicHistoryTests(unittest.TestCase):
+    def test_removed_private_path_and_blob_remain_rejected(self):
+        from validate_public import check_history
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(root), *args], stderr=subprocess.DEVNULL)
+            git('init', '-q')
+            git('config', 'user.name', 'Synthetic fixture')
+            git('config', 'user.email', 'fixture' + '@' + 'example.invalid')
+            (root / 'README.md').write_text('Generic content', encoding='utf-8')
+            git('add', 'README.md'); git('commit', '-qm', 'clean')
+            self.assertEqual(check_history(root), [])
+            hidden_name = 'synthetic-private.md'
+            (root / hidden_name).write_text('Mock private record', encoding='utf-8')
+            (root / 'README.md').write_text('ghp_' + 'A' * 32, encoding='utf-8')
+            git('add', '.'); git('commit', '-qm', 'bad history')
+            (root / hidden_name).unlink()
+            (root / 'README.md').write_text('Generic content', encoding='utf-8')
+            git('add', '-A'); git('commit', '-qm', 'remove bad content')
+            result = ' '.join(check_history(root))
+            self.assertIn('history-unexpected-path', result)
+            self.assertIn('history-secret-token', result)
+            self.assertNotIn(hidden_name, result)
+            self.assertNotIn('ghp_' + 'A' * 32, result)
 
 
 if __name__ == '__main__':

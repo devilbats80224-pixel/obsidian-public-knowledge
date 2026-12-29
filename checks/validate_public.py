@@ -66,9 +66,59 @@ def check(root, names):
     return errors
 
 
+def check_history(root):
+    """Verify every reachable public commit, not merely the current checkout.
+
+    Old commits may contain a subset of today's reviewed paths. For every
+    path and blob, enforce the same content/byte constraints and never print
+    names or captured values. A shallow checkout is not evidence of history.
+    """
+    root = Path(root).resolve()
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(root), *args], stderr=subprocess.DEVNULL)
+    try:
+        if git('rev-parse', '--is-shallow-repository').strip() != b'false':
+            return ['history-incomplete']
+        commits = git('rev-list', '--all', 'HEAD').splitlines()
+        if not commits:
+            return ['history-empty']
+        errors, scanned = set(), set()
+        for commit in commits:
+            for entry in git('ls-tree', '-r', '-z', commit.decode('ascii')).split(b'\0'):
+                if not entry:
+                    continue
+                metadata, raw_name = entry.split(b'\t', 1)
+                mode, kind, oid = metadata.decode('ascii').split(' ')
+                name = raw_name.decode('utf-8', 'strict')
+                if name not in ALLOWED:
+                    errors.add('history-unexpected-path (name suppressed)')
+                if mode not in ('100644', '100755') or kind != 'blob':
+                    errors.add('history-invalid-object')
+                    continue
+                if oid in scanned:
+                    continue
+                scanned.add(oid)
+                if int(git('cat-file', '-s', oid)) > MAX_BYTES:
+                    errors.add('history-file-too-large')
+                    continue
+                try:
+                    body = git('cat-file', 'blob', oid).decode('utf-8', 'strict')
+                    if '\x00' in body:
+                        raise ValueError('binary')
+                except (ValueError, UnicodeError):
+                    errors.add('history-invalid-public-text')
+                    continue
+                for rule, regex in RULES.items():
+                    if regex.search(body):
+                        errors.add(f'history-{rule} (value suppressed)')
+        return sorted(errors)
+    except (OSError, ValueError, UnicodeError, subprocess.CalledProcessError):
+        return ['history-read-failed']
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
-    errors = check(root, tracked(root))
+    errors = check(root, tracked(root)) + check_history(root)
     if errors:
         print('PUBLIC_SCOPE_FAIL: expected only reviewed UTF-8 text without private patterns')
         for error in errors:
